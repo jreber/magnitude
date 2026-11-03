@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// Where an opened request's state comes from.
+#[derive(Clone, Copy)]
+enum Opening<'a> {
+    /// Fresh state at zero.
+    Fresh,
+    /// A resume state's, forked at a position at or before its own
+    /// ([`ResumeState::forkable_at`]).
+    Resume(&'a ResumeState, usize),
+    /// Saved state exported from this domain's stores, imported into them.
+    Import {
+        target: &'a ExportedState,
+        head: Option<&'a ExportedState>,
+    },
+}
+
+impl Opening<'_> {
+    /// The position the opened state is at.
+    fn position(self) -> usize {
+        match self {
+            Self::Fresh => 0,
+            Self::Resume(_, position) => position,
+            Self::Import { target, .. } => target.position,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenRequirements {
     target_banks: usize,
@@ -80,9 +106,37 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// ([`ResumeState::forkable_at`]).
     pub fn open_state_at(
         &mut self,
-        mut unchained: Unchained<'_>,
+        unchained: Unchained<'_>,
         request: RequestId,
         from: Option<(&ResumeState, usize)>,
+        rows: u64,
+    ) -> Result<Vec<Operation>, DomainError> {
+        let opening = from.map_or(Opening::Fresh, |(state, position)| Opening::Resume(state, position));
+        self.open(unchained, request, opening, rows)
+    }
+
+    /// Make a request with installed input resident from saved state
+    /// exported from this domain's stores ([`StateCheckpoint::export`]), the
+    /// SSD cold tier's: as [`Self::open_state`] opens from a resume state,
+    /// the saved rows imported into the stores where it would fork one. The
+    /// sequence holds the first `position` tokens of its input, and no
+    /// image's features: the cold tier saves no state conditioned on one.
+    pub fn restore_state(
+        &mut self,
+        unchained: Unchained<'_>,
+        request: RequestId,
+        target: &ExportedState,
+        head: Option<&ExportedState>,
+        rows: u64,
+    ) -> Result<Vec<Operation>, DomainError> {
+        self.open(unchained, request, Opening::Import { target, head }, rows)
+    }
+
+    fn open(
+        &mut self,
+        mut unchained: Unchained<'_>,
+        request: RequestId,
+        opening: Opening<'_>,
         rows: u64,
     ) -> Result<Vec<Operation>, DomainError> {
         let entry = self.requests.get(&request).expect("invariant violated: an opened request has no installed input");
@@ -91,7 +145,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             "invariant violated: request {} opens already resident",
             request.0
         );
-        let resumes = from.map_or(0, |(_, position)| position) as u64;
+        let from = match opening {
+            Opening::Resume(state, position) => Some((state, position)),
+            Opening::Fresh | Opening::Import { .. } => None,
+        };
+        let resumes = opening.position() as u64;
         assert!(
             resumes <= rows,
             "invariant violated: request {} resumes at row {resumes}, past the {rows} rows it opens with",
@@ -118,9 +176,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .map_err(DomainError::request_short)?;
         let opened = (|| -> Result<_, DomainError> {
             self.conclude_chain()?;
-            match from {
-                Some((state, position)) => self.fork_resume_state_at(state, position),
-                None => self.fresh_state(&mut unchained),
+            match opening {
+                Opening::Resume(state, position) => self.fork_resume_state_at(state, position),
+                Opening::Fresh => self.fresh_state(&mut unchained),
+                Opening::Import { target, head } => self.import_state(&mut unchained, request, target, head),
             }
         })();
         let (target, head) = match opened {
@@ -138,12 +197,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let boundary = from.and_then(|(state, pos)| {
             (pos == state.position()).then(|| state.boundary.clone()).flatten()
         });
-        // A resumed sequence holds the tokens of the state it resumes.
-        let tokens = from.map_or_else(Default::default, |(state, pos)| {
-            input::TokenHistory::starting(&state.tokens[..pos])
-        });
-        let (image_features, encodes) = {
+        let (tokens, image_features, encodes) = {
             let entry = self.requests.get(&request).expect("request checked above");
+            // A resumed sequence holds the tokens of the state it resumes; an
+            // imported one, those of its input before its position.
+            let tokens = match opening {
+                Opening::Resume(state, position) => input::TokenHistory::starting(&state.tokens[..position]),
+                Opening::Import { .. } => input::TokenHistory::starting(&entry.input.tokens()[..position]),
+                Opening::Fresh => Default::default(),
+            };
             let spans = entry.input.layout().spans();
             let mut image_features = BTreeMap::new();
             let mut encodes = Vec::new();
@@ -168,7 +230,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     });
                 }
             }
-            (image_features, encodes)
+            (tokens, image_features, encodes)
         };
         let graph_replays_at_open = self.graph_replays();
         self.change_state(|this, _| {
@@ -214,6 +276,50 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let rows = self.execution.resources().target_state().context_rows as u64;
         let unchained = self.unchained(bindings).expect("invariant violated: a test opens a request beside a chain");
         self.open_state(unchained, request, from, rows)
+    }
+
+    /// Import saved state into this domain's stores as fresh histories hold
+    /// it ([`StateStore::import`]): each store first grows by the whole
+    /// pages its saved rows take and the bank the import claims, as an open
+    /// provisions its banks ([`Self::provision_open`]).
+    fn import_state(
+        &mut self,
+        unchained: &mut Unchained<'_>,
+        request: RequestId,
+        target: &ExportedState,
+        head: Option<&ExportedState>,
+    ) -> Result<(SequenceState, Option<SequenceState>), DomainError> {
+        if self.head_store.is_some() != head.is_some() {
+            return Err(DomainError::invariant(
+                "restore state head does not match the domain head arena",
+            ));
+        }
+        let entry = self.requests.get(&request).expect("invariant violated: an opened request has no installed input");
+        if entry.input.tokens().len() < target.position {
+            return Err(DomainError::invariant(
+                "restore position exceeds the admitted input tokens",
+            ));
+        }
+        self.conclude_chain()?;
+        let requirements = self.open_requirements();
+        let target_demands = self.target_store.import_demands(target);
+        let head_demands = self
+            .head_store
+            .as_ref()
+            .zip(head)
+            .map(|(store, saved)| store.import_demands(saved));
+        self.grant_state_growth(unchained.bindings(), false, &target_demands, &[], requirements.target_banks())?;
+        if let Some(demands) = head_demands {
+            self.grant_state_growth(unchained.bindings(), true, &demands, &[], requirements.head_banks())?;
+        }
+        let target = self.target_store.import(target)?;
+        let head = self
+            .head_store
+            .as_ref()
+            .zip(head)
+            .map(|(store, saved)| store.import(saved))
+            .transpose()?;
+        Ok((target, head))
     }
 
     fn fresh_state(

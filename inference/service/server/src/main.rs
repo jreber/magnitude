@@ -209,6 +209,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             if let Some(auth_token) = auth_token {
                 state = state.with_authorization(auth_token);
             }
+            let release_runtime = runtime.clone();
             let serving = magnitude_serving::Serving::new(Arc::new(runtime.clone()));
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
@@ -247,6 +248,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
                         None => interrupt_signal().await,
                     }
                     graceful_shutdown_tx.send_replace(true);
+                    // Release the worker first: open streaming connections can hold the
+                    // graceful drain past the parent's kill, and the worker spills on release.
+                    release_runtime.shutdown().await;
                 })
                 .await;
             shutdown_tx.send_replace(true);

@@ -27,8 +27,8 @@ use magnitude_service_contracts::models::{
     ModelAssessment, ModelAssessments, ModelAssessmentsInvalidation, ModelAssessmentsSnapshot,
     ModelCandidate, ModelCandidates, ModelDomainInvalidation, ModelDownload, ModelDownloadId,
     ModelDownloadState, ModelDownloads, ModelDownloadsInvalidation, ModelDownloadsResponse,
-    ModelId, ModelInstance, ModelInstanceId, ModelInstanceLifecycle, ModelInstancesInvalidation,
-    ModelInstancesSnapshot, ModelLoadPlan, StartModelDownloadRequest, StartModelDownloadResponse,
+    ModelId, ModelInstance, ModelInstanceId, ModelInstanceLifecycle, ModelInstanceThroughput,
+    ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadPlan, StartModelDownloadRequest, StartModelDownloadResponse,
 };
 use magnitude_service_contracts::{
     HardwareProvider, HardwareSnapshot, HuggingFaceCredential, HuggingFaceModelCatalog,
@@ -275,7 +275,7 @@ impl StoreRuntime {
         }
         self.assessments.shutdown();
         self.candidates.shutdown();
-        self.instances.shutdown();
+        self.instances.shutdown().await;
         self.measurement_shutdown_tx.send_replace(true);
         if let Some(owner) = self.measurement_owner.lock().await.take() {
             owner.ended().await;
@@ -752,6 +752,14 @@ impl ModelInstanceController for SwappableRuntime {
     fn instances(&self) -> BoxFuture<'_, Result<ModelInstancesSnapshot, InventoryError>> {
         let active = self.active();
         Box::pin(async move { active.instances.instances().await })
+    }
+
+    fn throughput(
+        &self,
+        instance_id: ModelInstanceId,
+    ) -> BoxFuture<'_, Result<ModelInstanceThroughput, InventoryError>> {
+        let active = self.active();
+        Box::pin(async move { active.instances.throughput(instance_id).await })
     }
 
     fn watch_instances(&self) -> BoxStream<'static, ModelInstancesInvalidation> {

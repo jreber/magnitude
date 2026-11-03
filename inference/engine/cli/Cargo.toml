@@ -21,6 +21,7 @@ seismic.workspace = true
 seismic-threads.workspace = true
 seismic-threads-tokio.workspace = true
 serde_json.workspace = true
+sha2 = "=0.11.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal"] }
 
 [lints]

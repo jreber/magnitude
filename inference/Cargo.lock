@@ -2255,6 +2255,7 @@ dependencies = [
 name = "magnitude-engine"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "flate2",
  "libc",
  "magnitude-artifacts",
@@ -2310,6 +2311,7 @@ dependencies = [
  "seismic-threads",
  "seismic-threads-tokio",
  "serde_json",
+ "sha2 0.11.0",
  "tokio",
 ]
 
@@ -2639,6 +2641,7 @@ dependencies = [
 name = "magnitude-scheduler"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "magnitude-executor",
  "magnitude-family-contracts",
  "magnitude-generation",
