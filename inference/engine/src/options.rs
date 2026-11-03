@@ -582,6 +582,17 @@ pub struct ExecutionManifest {
     /// The machine's page-release rate, which a load's searches price giving
     /// memory back by.
     pub release: ReleaseRate,
+    /// The model package's SHA-256 content hash, when the host names one;
+    /// `None` identifies no model for the disk tier.
+    pub model_sha256: Option<String>,
+    /// The directory the host keeps its SSD state cache under; `None` caches
+    /// no state on disk.
+    pub state_cache: Option<PathBuf>,
+    /// The bytes the SSD state cache may occupy.
+    pub state_cache_budget_bytes: u64,
+    /// The hex identity the SSD state cache's entries are keyed by, set by
+    /// `EngineConfiguration::resolve`; `None` keys no disk state.
+    pub state_cache_identity: Option<String>,
     /// How the model's Prepare tunes, and the budget its load reads records
     /// under: [`TuningSettings::STANDARD`] unless a diagnostic host chooses
     /// a budget or fresh tuning. A load never searches and reads stored
@@ -647,6 +658,10 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
             "kernel_cache",
             "model_store",
             "release",
+            "model_sha256",
+            "state_cache",
+            "state_cache_budget_bytes",
+            "state_cache_identity",
             "tuning",
             "tuning_trace",
             "plan_form",
@@ -663,6 +678,10 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
             KernelCache,
             ModelStore,
             Release,
+            ModelSha256,
+            StateCache,
+            StateCacheBudgetBytes,
+            StateCacheIdentity,
             Tuning,
             TuningTrace,
             PlanForm,
@@ -691,6 +710,10 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                             "kernel_cache" => Field::KernelCache,
                             "model_store" => Field::ModelStore,
                             "release" => Field::Release,
+                            "model_sha256" => Field::ModelSha256,
+                            "state_cache" => Field::StateCache,
+                            "state_cache_budget_bytes" => Field::StateCacheBudgetBytes,
+                            "state_cache_identity" => Field::StateCacheIdentity,
                             "tuning" => Field::Tuning,
                             "tuning_trace" => Field::TuningTrace,
                             "plan_form" => Field::PlanForm,
@@ -742,15 +765,21 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                 let release = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(9, &self))?;
+                let model_sha256 = seq.next_element()?.unwrap_or(None);
+                let state_cache = seq.next_element()?.unwrap_or(None);
+                let state_cache_budget_bytes = seq
+                    .next_element()?
+                    .unwrap_or_else(default_state_cache_budget);
+                let state_cache_identity = seq.next_element()?.unwrap_or(None);
                 let tuning = seq
                     .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(10, &self))?;
+                    .ok_or_else(|| de::Error::invalid_length(14, &self))?;
                 let tuning_trace = seq
                     .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(11, &self))?;
+                    .ok_or_else(|| de::Error::invalid_length(15, &self))?;
                 let plan_form = seq
                     .next_element()?
-                    .ok_or_else(|| de::Error::invalid_length(12, &self))?;
+                    .ok_or_else(|| de::Error::invalid_length(16, &self))?;
                 let device_selection = reconcile_device_selection(device, device_selection)
                     .map_err(de::Error::custom)?;
                 Ok(ExecutionManifest {
@@ -764,6 +793,10 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                     kernel_cache,
                     model_store,
                     release,
+                    model_sha256,
+                    state_cache,
+                    state_cache_budget_bytes,
+                    state_cache_identity,
                     tuning,
                     tuning_trace,
                     plan_form,
@@ -781,6 +814,10 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                 let mut kernel_cache = None;
                 let mut model_store = None;
                 let mut release = None;
+                let mut model_sha256 = None;
+                let mut state_cache = None;
+                let mut state_cache_budget_bytes = None;
+                let mut state_cache_identity = None;
                 let mut tuning = None;
                 let mut tuning_trace = None;
                 let mut plan_form = None;
@@ -847,6 +884,30 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                             }
                             release = Some(map.next_value()?);
                         }
+                        Field::ModelSha256 => {
+                            if model_sha256.is_some() {
+                                return Err(de::Error::duplicate_field("model_sha256"));
+                            }
+                            model_sha256 = Some(map.next_value()?);
+                        }
+                        Field::StateCache => {
+                            if state_cache.is_some() {
+                                return Err(de::Error::duplicate_field("state_cache"));
+                            }
+                            state_cache = Some(map.next_value()?);
+                        }
+                        Field::StateCacheBudgetBytes => {
+                            if state_cache_budget_bytes.is_some() {
+                                return Err(de::Error::duplicate_field("state_cache_budget_bytes"));
+                            }
+                            state_cache_budget_bytes = Some(map.next_value()?);
+                        }
+                        Field::StateCacheIdentity => {
+                            if state_cache_identity.is_some() {
+                                return Err(de::Error::duplicate_field("state_cache_identity"));
+                            }
+                            state_cache_identity = Some(map.next_value()?);
+                        }
                         Field::Tuning => {
                             if tuning.is_some() {
                                 return Err(de::Error::duplicate_field("tuning"));
@@ -887,6 +948,11 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                 let kernel_cache = kernel_cache.unwrap_or(None);
                 let model_store = model_store.unwrap_or(None);
                 let release = release.ok_or_else(|| de::Error::missing_field("release"))?;
+                let model_sha256 = model_sha256.unwrap_or(None);
+                let state_cache = state_cache.unwrap_or(None);
+                let state_cache_budget_bytes =
+                    state_cache_budget_bytes.unwrap_or_else(default_state_cache_budget);
+                let state_cache_identity = state_cache_identity.unwrap_or(None);
                 let tuning = tuning.ok_or_else(|| de::Error::missing_field("tuning"))?;
                 let tuning_trace = tuning_trace.unwrap_or(None);
                 let plan_form = plan_form.unwrap_or(None);
@@ -902,6 +968,10 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
                     kernel_cache,
                     model_store,
                     release,
+                    model_sha256,
+                    state_cache,
+                    state_cache_budget_bytes,
+                    state_cache_identity,
                     tuning,
                     tuning_trace,
                     plan_form,
@@ -911,6 +981,44 @@ impl<'de> serde::Deserialize<'de> for ExecutionManifest {
 
         deserializer.deserialize_struct("ExecutionManifest", FIELDS, ExecutionManifestVisitor)
     }
+}
+
+/// The host's standing budget for the SSD state cache.
+fn default_state_cache_budget() -> u64 {
+    64 * 1024 * 1024 * 1024
+}
+
+/// The bound on the sum of every identity dir under `cache/state` (each is
+/// bounded by [`default_state_cache_budget`]); it must be at least that large.
+/// A rebuild or model change starts a new identity dir and leaves the old one;
+/// the least recently used dirs are removed past this bound.
+pub fn default_state_cache_total_budget() -> u64 {
+    128 * 1024 * 1024 * 1024
+}
+
+/// The identity a disk-cached state is keyed by: the blake3 hash over the
+/// manifest's model content hash, the KV codec identity, the template
+/// fingerprint and the engine build, in that order, each followed by one
+/// `0x00` separator byte. Never the state cache path or budget. `None` when
+/// the host names no model content hash.
+pub fn cache_identity(
+    manifest: &ExecutionManifest,
+    kv_codec_identity: &[u8],
+    template_fingerprint: &[u8],
+    engine_build: &[u8],
+) -> Option<[u8; 32]> {
+    let model_sha256 = manifest.model_sha256.as_ref()?;
+    let mut hasher = blake3::Hasher::new();
+    for input in [
+        model_sha256.as_bytes(),
+        kv_codec_identity,
+        template_fingerprint,
+        engine_build,
+    ] {
+        hasher.update(input);
+        hasher.update(&[0]);
+    }
+    Some(*hasher.finalize().as_bytes())
 }
 
 /// Device-free readiness evidence returned only after worker construction has
@@ -1070,6 +1178,10 @@ impl ExecutionManifest {
             kernel_cache,
             model_store,
             release,
+            model_sha256: None,
+            state_cache: None,
+            state_cache_budget_bytes: default_state_cache_budget(),
+            state_cache_identity: None,
             tuning: TuningSettings::STANDARD,
             tuning_trace: None,
             plan_form: None,
@@ -1764,6 +1876,21 @@ pub(crate) mod tests {
             assert_eq!(decoded.tuning, manifest.tuning, "{case}");
             assert_eq!(decoded.tuning_trace, manifest.tuning_trace, "{case}");
         }
+    }
+
+    #[test]
+    fn cache_identity_is_stable() {
+        let manifest = |sha: Option<&str>| ExecutionManifest {
+            model_sha256: sha.map(str::to_string),
+            ..manifest_with_kernel_cache(None)
+        };
+        let identity = |manifest: &ExecutionManifest| {
+            cache_identity(manifest, b"kv-codec", b"template", b"engine-build")
+        };
+        let named = manifest(Some("e3b0c442"));
+        assert_eq!(identity(&named), identity(&manifest(Some("e3b0c442"))));
+        assert_ne!(identity(&named), identity(&manifest(Some("9f2c1a00"))));
+        assert_eq!(identity(&manifest(None)), None);
     }
 
     /// A fixture manifest whose host named `kernel_cache`.

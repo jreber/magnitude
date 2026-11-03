@@ -44,6 +44,7 @@ use magnitude_chat::{
 };
 use magnitude_grammar::CacheLimits;
 use magnitude_scheduler::{
+    cold_tier::EntryKey,
     owner::Owner,
     worker::{Driven, SpawnError, Wakes, Worker, WorkerWakeHandle},
 };
@@ -369,12 +370,25 @@ fn build_single_execution_owner(
     let backend = domain.execution_backend();
     let service = resolved_service_limits(&manifest.service, &domain.execution_limits());
     let resources = ResourcePlanSummary::from_plan(&plan).map_err(internal)?;
+    // The identity the host resolved onto the manifest; `None` keys no
+    // disk state, and an identity that no longer parses disables the
+    // tier with a warning rather than failing the load.
+    let cold_identity = match manifest.state_cache_identity.as_deref() {
+        None => None,
+        Some(hex) => EntryKey::from_hex(hex).map(|key| key.bytes()).or_else(|| {
+            tracing::warn!("invalid state-cache identity {hex}; SSD state cache disabled");
+            None
+        }),
+    };
     let owner = Owner::with_resource_plan(
         domain,
         bindings,
         service.clone(),
         &plan,
         Arc::new(wakes) as Arc<dyn Wakes>,
+        cold_identity,
+        manifest.state_cache.clone(),
+        manifest.state_cache_budget_bytes,
     )
     .map_err(internal)?;
     let census = AllocationCensus {

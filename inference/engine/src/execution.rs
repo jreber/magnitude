@@ -2574,6 +2574,11 @@ fn prepared_key(manifest: &ExecutionManifest) -> Result<TuningCacheKey, LoadErro
                 ref kernel_cache,
                 ref model_store,
                 ref release,
+                // The SSD state cache keys no prepared form.
+                model_sha256: _,
+                state_cache: _,
+                state_cache_budget_bytes: _,
+                state_cache_identity: _,
                 ref tuning,
                 ref tuning_trace,
                 ref plan_form,

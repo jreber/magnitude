@@ -11,6 +11,10 @@ const GPU_SHADER_DIRS: &[&str] = &[
 ];
 
 fn main() {
+    // This value is an input to the cold-tier cache identity (`options.rs`
+    // `cache_identity`): any source change starts a new, empty
+    // `cache/state/IDENTITY_HEX` dir, and old dirs are reclaimed by
+    // `collect_identity_dirs`.
     println!(
         "cargo:rustc-env=MAGNITUDE_ENGINE_RUST_BUILD={}",
         magnitude_source_identity::of_closure_excluding_paths(env!("CARGO_PKG_NAME"), GPU_SHADER_DIRS)

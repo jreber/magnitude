@@ -21,7 +21,7 @@ use crate::{
 };
 use magnitude_family_contracts::{ModelDefinition, PreparedModelInput};
 use magnitude_state::{
-    OwnedAdvanceResolution, OwnedChainAdvance, OwnedStateAdvance, OwnedSuccessorAdvance,
+    ExportedState, OwnedAdvanceResolution, OwnedChainAdvance, OwnedStateAdvance, OwnedSuccessorAdvance,
     OwnedTailRelocation, RowDemand, SequenceState, StateCheckpoint, StateStore, StoreBindings,
     TentativeAdvance,
 };
@@ -868,6 +868,16 @@ impl ResumeState {
             return None;
         }
         self.target.can_fork_interior_at(bound).then_some(bound)
+    }
+
+    /// The head checkpoint, when the domain has a head arena.
+    pub fn head(&self) -> Option<&StateCheckpoint> {
+        self.head.as_ref()
+    }
+
+    /// The MTP boundary feature, when the domain has one.
+    pub fn boundary(&self) -> Option<&FeatureRef> {
+        self.boundary.as_ref()
     }
 }
 

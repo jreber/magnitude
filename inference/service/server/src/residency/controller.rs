@@ -32,10 +32,10 @@ use magnitude_engine::worker::protocol::{LoadProgress, MemoryObservation, RoomAn
 use magnitude_service_contracts::models::{
     ContextChoice, DrafterChoice, InstalledModelPackages as _, LoadedPackages, MemoryShortage,
     ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessments,
-    ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
-    ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ModelLoadStage,
-    ModelOptimizationProgress, ModelOptimizer, ModelPackageId, ModelServingConfiguration,
-    PackageRemover, ServableModelBundle, ServingProfile,
+    ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId, ModelInstanceLifecycle,
+    ModelInstanceThroughput, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice,
+    ModelLoadPlan, ModelLoadStage, ModelOptimizationProgress, ModelOptimizer, ModelPackageId,
+    ModelServingConfiguration, PackageRemover, ServableModelBundle, ServingProfile,
 };
 use magnitude_service_contracts::{HardwareDeviceId, InventoryError};
 use magnitude_service_models::{
@@ -63,9 +63,14 @@ use crate::worker_process::WorkerLauncher;
 
 /// How long a ready instance with no lease stays resident.
 pub const MODEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// How long a released worker has to answer its shutdown — and, once answered, to finish exiting
-/// — before it is killed.
+/// How long a released worker that answered its shutdown has to finish exiting before it is
+/// killed.
 pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a released worker has to answer its shutdown before it is killed: to end every
+/// request it holds, write its newest KV checkpoints to disk and make every durable effect of
+/// its load. Its process then ends at once, and the system's release of what it held is waited
+/// for however long it takes, as a kill's is: a kill cannot shorten it.
+pub(crate) const RELEASE_EXIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The same bound for an explicit stop, which must end active execution promptly.
 const INTERRUPTED_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
 /// How long a load retries `InsufficientMemory` after a previous worker exited, giving the OS
@@ -186,8 +191,10 @@ impl ModelInstances {
         }
     }
 
-    /// Stop the residency actor task (called only once verified idle).
-    pub fn shutdown(&self) {
+    /// Release the resident worker, letting it spill its newest KV checkpoints to disk, and
+    /// stop the residency actor task.
+    pub async fn shutdown(&self) {
+        self.residency.shutdown().await;
         if let Some(task) = self.actor_task.lock().expect("residency actor lock poisoned").take() {
             task.abort();
         }
@@ -373,6 +380,55 @@ impl ModelInstances {
         Box::pin(self.residency.snapshot())
     }
 
+    pub async fn throughput(
+        &self,
+        instance_id: ModelInstanceId,
+    ) -> Result<ModelInstanceThroughput, InventoryError> {
+        let snapshot = self.residency.snapshot().await?;
+        let instance = snapshot
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .ok_or_else(|| InventoryError::NotFound(instance_id.0.clone()))?;
+        if !matches!(instance.lifecycle, ModelInstanceLifecycle::Ready { .. }) {
+            return Err(InventoryError::NotReady(instance_id.0.clone()));
+        }
+        let model_id = instance.model_id.clone();
+        match self.supervisor.throughput_for_instance(&instance_id).await {
+            Ok(Some(snapshot)) => {
+                let still_ready = self
+                    .residency
+                    .snapshot()
+                    .await?
+                    .instances
+                    .iter()
+                    .any(|i| i.id == instance_id && matches!(i.lifecycle, ModelInstanceLifecycle::Ready { .. }));
+                if !still_ready {
+                    return Err(InventoryError::NotFound(instance_id.0.clone()));
+                }
+                if snapshot.window_ms != 10_000 {
+                    return Err(InventoryError::Upstream("unexpected throughput window".into()));
+                }
+                if snapshot.ready {
+                    Ok(ModelInstanceThroughput::Ready {
+                        instance_id,
+                        model_id,
+                        window_ms: snapshot.window_ms,
+                        tokens_per_second: snapshot.accepted_tokens as f64 / 10.0,
+                    })
+                } else {
+                    Ok(ModelInstanceThroughput::WarmingUp {
+                        instance_id,
+                        model_id,
+                        window_ms: snapshot.window_ms,
+                    })
+                }
+            }
+            Ok(None) => Err(InventoryError::NotFound(instance_id.0.clone())),
+            Err(_) => Err(InventoryError::Upstream("throughput observation failed".into())),
+        }
+    }
+
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ModelInstancesInvalidation> {
         self.residency.subscribe()
     }
@@ -425,6 +481,13 @@ impl magnitude_service_api::ModelInstanceController for ModelInstances {
 
     fn instances(&self) -> BoxFuture<'_, Result<ModelInstancesSnapshot, InventoryError>> {
         ModelInstances::instances(self)
+    }
+
+    fn throughput(
+        &self,
+        instance_id: ModelInstanceId,
+    ) -> BoxFuture<'_, Result<ModelInstanceThroughput, InventoryError>> {
+        Box::pin(ModelInstances::throughput(self, instance_id))
     }
 
     /// The current revision, then every change.
@@ -980,19 +1043,22 @@ async fn release_worker_process(
     interruption: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ModelOperationFailure> {
     // Shutdown first in every case: the worker ends its open requests with
-    // `ModelUnloaded { Shutdown }` (`model_instance_stopped`), then its process ends. An
-    // interrupted release bounds its answer and post-answer exit by the short bound instead of
-    // the graceful one.
+    // `ModelUnloaded { Shutdown }` (`model_instance_stopped`), writes its newest KV checkpoints
+    // to disk, then its process ends. Its answer is bounded by `RELEASE_EXIT` and its
+    // post-answer exit by `GRACEFUL_EXIT`; an interrupted release bounds both by the short
+    // bound instead.
     worker.shutdown();
     let mut interrupted = interrupt_immediately;
-    let bound = |interrupted: bool| {
+    let bound = |interrupted: bool, answered: bool| {
         if interrupted {
             INTERRUPTED_ANSWER
-        } else {
+        } else if answered {
             GRACEFUL_EXIT
+        } else {
+            RELEASE_EXIT
         }
     };
-    let mut deadline = tokio::time::Instant::now() + bound(interrupted);
+    let mut deadline = tokio::time::Instant::now() + bound(interrupted, false);
     let mut answered = false;
     let mut killed = false;
     loop {
@@ -1004,7 +1070,7 @@ async fn release_worker_process(
                     // Once the worker answers `Unloaded`, bound how long it may linger in
                     // post-answer teardown before force-killing it so a wedged cleanup cannot
                     // hold residency in `Stopping` forever.
-                    deadline = tokio::time::Instant::now() + bound(interrupted);
+                    deadline = tokio::time::Instant::now() + bound(interrupted, true);
                 }
                 if killed || tokio::time::Instant::now() < deadline {
                     tokio::select! {

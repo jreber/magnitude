@@ -221,6 +221,12 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                 }
                 Ok(WorkerReply::Acknowledged)
             }
+            WorkerCommand::Throughput => match &self.execution {
+                Execution::Serving(owner) | Execution::Draining(owner, _) => {
+                    Ok(WorkerReply::Throughput(owner.throughput()))
+                }
+                Execution::Stopped { cause, .. } => Err(format!("execution stopped: {cause}")),
+            },
         }
     }
 
@@ -292,7 +298,9 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                     }
                 },
                 Execution::Draining(owner, cause) => match owner.run(now) {
-                    Ok((owner, Ran { in_flight: false, .. })) => {
+                    Ok((mut owner, Ran { in_flight: false, .. })) => {
+                        // Shutdown and memory-pressure drains both lose the RAM cache.
+                        owner.spill_on_unload();
                         self.execution = Execution::Stopped { cause, ended: Some(owner) }
                     }
                     // A draining owner answers no shortage: its flight's end
@@ -1340,7 +1348,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             req.sender.fail(req_err.clone());
             retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
         }
-        self.prefix_cache.evict_all();
+        self.prefix_cache.evict_all(0);
         // Drop the sharded executor handle AFTER every active sequence state
         // and prefix cache checkpoint is gone so `ManuallyDrop<MeshStateStore>`
         // releases cleanly without live state references.
@@ -1635,6 +1643,11 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             WorkerCommand::AttachMeasurementProcess { .. } | WorkerCommand::Reprice => {
                 Ok(WorkerReply::Acknowledged)
             }
+            // ponytail: a sharded mesh keeps no throughput window; add one
+            // when the mesh owner reports live throughput.
+            WorkerCommand::Throughput => {
+                Err("a sharded mesh does not report live throughput".into())
+            }
         }
     }
 
@@ -1644,7 +1657,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             Event::MemoryPressure => {
                 let held = Self::held_entries_with(&self.prefix_cache, &self.active, None);
                 if held.is_empty() {
-                    self.prefix_cache.evict_all();
+                    self.prefix_cache.evict_all(0);
                 } else {
                     while self.prefix_cache.release_unspared(&held) {}
                     while self.prefix_cache.len() > held.len()
@@ -1695,7 +1708,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                     req.sender.fail(RequestError::WorkerClosed);
                     retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
                 }
-                self.prefix_cache.evict_all();
+                self.prefix_cache.evict_all(0);
                 if self.stopped.is_none() {
                     self.stopped = Some(UnloadCause::Shutdown);
                 }
@@ -2872,7 +2885,7 @@ mod tests {
         mesh.close(plan3.seq);
 
         // Clean drop safety: evicting all checkpoints drops all referenced mesh rows.
-        cache.evict_all();
+        cache.evict_all(0);
         assert_eq!(mesh.referenced_bytes(), 0);
         drop(cache);
         drop(mesh);
@@ -3088,7 +3101,7 @@ mod tests {
             .expect("provision must succeed after evicting idle cached prefix");
 
         mesh.close(plan_b.seq);
-        cache.evict_all();
+        cache.evict_all(0);
         assert_eq!(mesh.referenced_bytes(), 0);
         drop(cache);
         drop(mesh);
@@ -3267,7 +3280,7 @@ mod tests {
         assert!(safe_plan.branches.is_empty());
 
         mesh.close(safe_plan.seq);
-        cache.evict_all();
+        cache.evict_all(0);
         drop(cache);
         drop(mesh);
     }

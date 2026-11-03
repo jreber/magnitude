@@ -33,6 +33,27 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The SHA-256 of the model's shards' bytes, in order: a single-file
+/// model's hash is its file's.
+fn sha256_files(paths: &[PathBuf]) -> Option<String> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    for path in paths {
+        let mut file = std::fs::File::open(path).ok()?;
+        loop {
+            let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Some(hex)
+}
+
 struct Options {
     target_shards: Vec<PathBuf>,
     projector: ProjectorSelection,
@@ -359,6 +380,7 @@ fn run() -> Result<(), String> {
         None => None,
     };
     let release = ReleaseRate::of_machine(options.kernel_cache.as_deref().zip(topology.as_deref()));
+    let model_sha256 = sha256_files(&options.target_shards);
     let mut resolved = EngineConfiguration {
         package: PackageOptions {
             target_shards: options.target_shards,
@@ -382,6 +404,7 @@ fn run() -> Result<(), String> {
         device: options.device,
         kernel_cache: options.kernel_cache,
         release,
+        model_sha256,
     }
     .resolve()
     .map_err(|error| error.to_string())?;
