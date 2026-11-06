@@ -12,6 +12,8 @@ export const ServingUsageRecord = Schema.Struct({
   completedAt: Schema.Number,
   input: Schema.NullOr(Count),
   cached: Schema.NullOr(Count),
+  /** Prompt tokens restored from the SSD cold tier; null when the path cannot say. */
+  cold: Schema.NullOr(Count),
   output: Schema.NullOr(Count),
   generationMs: Schema.NullOr(Schema.Number.pipe(Schema.positive())),
   firstTokenMs: Schema.NullOr(Schema.Number.pipe(Schema.nonNegative())),
@@ -61,6 +63,7 @@ export const ServingUsageLive = Layer.scoped(ServingUsage, Effect.gen(function* 
           CREATE INDEX IF NOT EXISTS usage_date ON usage(completed_at);
           CREATE INDEX IF NOT EXISTS usage_model_date ON usage(model, completed_at);
           CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY CHECK(id = 1), since REAL NOT NULL);`)
+        if (!db.query("PRAGMA table_info(usage)").all().some((c: any) => c.name === "cold")) db.exec("ALTER TABLE usage ADD COLUMN cold INTEGER")
         db.query("INSERT OR IGNORE INTO metadata VALUES (1, ?)").run(Date.now())
         database = db
         return db
@@ -91,9 +94,9 @@ export const ServingUsageLive = Layer.scoped(ServingUsage, Effect.gen(function* 
     const parsed = yield* Schema.decodeUnknown(ServingUsageRecord)(value).pipe(Effect.mapError(() => new ServingUsageFailed({ message: "Invalid usage evidence." })))
     const models = yield* currentModels
     const model = canonicalize(parsed.model, models)
-    yield* operation(() => db.query("INSERT OR IGNORE INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+    yield* operation(() => db.query("INSERT OR IGNORE INTO usage (id, model, completed_at, input, cached, output, generation_ms, first_token_ms, complete, cold) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
       parsed.id, model, parsed.completedAt, parsed.input, parsed.cached, parsed.output,
-      parsed.generationMs, parsed.firstTokenMs, Number(parsed.complete),
+      parsed.generationMs, parsed.firstTokenMs, Number(parsed.complete), parsed.cold,
     ))
   })).pipe(Effect.catchAll(error => Effect.sync(() => { recordingFailures++ }).pipe(Effect.zipRight(Effect.logError(error.message)))))
   const read = (request: ServingUsageRequest) => lock.withPermits(1)(Effect.gen(function* () {
@@ -110,6 +113,7 @@ export const ServingUsageLive = Layer.scoped(ServingUsage, Effect.gen(function* 
         COALESCE(SUM(output), 0) AS outputTokens,
         COALESCE(SUM(COALESCE(input, 0) + COALESCE(output, 0)), 0) AS totalTokens,
         COUNT(cached) AS cachedInputRequests,
+        COUNT(cold) AS coldSampleRequests, COALESCE(SUM(cold > 0), 0) AS coldRestoredRequests,
         SUM(CASE WHEN generation_ms IS NOT NULL THEN output END) AS speedTokens,
         SUM(CASE WHEN output IS NOT NULL THEN generation_ms END) AS speedMs,
         AVG(first_token_ms) AS timeToFirstTokenMs, COUNT(CASE WHEN output IS NOT NULL THEN generation_ms END) AS speedSamples,
