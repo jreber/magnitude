@@ -11224,6 +11224,10 @@ mod upload_region_tests {
             fn host_address(&self) -> Option<std::ptr::NonNull<u8>> {
                 None
             }
+            /// A stand-in for device memory: no entry was charged for it.
+            fn charged(&self) -> u64 {
+                0
+            }
         }
 
         static KERNELS: crate::native::CpuNativeKernels = crate::native::CpuNativeKernels {
@@ -11767,6 +11771,10 @@ mod upload_region_tests {
             }
             fn host_address(&self) -> Option<std::ptr::NonNull<u8>> {
                 None
+            }
+            /// A stand-in for device memory: no entry was charged for it.
+            fn charged(&self) -> u64 {
+                0
             }
         }
 
