@@ -3210,7 +3210,11 @@ impl<F: ProgramFamily> Service<F> {
             // On a fatal error every selected request, started or not, goes
             // back where the owner terminates it with that error: one held
             // here would be dropped without its outcome.
-            let reservation = match self.reserve(id, record, candidate, allowance, launch.selections, bindings) {
+            // Work composed before this round joins beside work that joined
+            // before it only within the rows left; with none before it, it
+            // always joins, so the budget alone never holds it.
+            let room = (!launch.operations.is_empty()).then_some(remaining_rows);
+            let reservation = match self.reserve(id, record, candidate, allowance, launch.selections, room, bindings) {
                 Ok(reservation) => reservation,
                 Err((_, error)) => {
                     self.return_reserved(reserved);
@@ -3277,9 +3281,10 @@ impl<F: ProgramFamily> Service<F> {
     }
 
     /// Reserve a selected request's start: everything that can turn it
-    /// back, its work's selection charge, its residency and its round's
-    /// ([`ReservedRound::reserve`]), so whatever it reserves joins the
-    /// launch.
+    /// back, its work's selection charge and rows, its residency and its
+    /// round's ([`ReservedRound::reserve`]), so whatever it reserves joins
+    /// the launch. `room` is the rows left beside work that joined before
+    /// it, `None` where none did.
     fn reserve(
         &mut self,
         id: RequestId,
@@ -3287,13 +3292,15 @@ impl<F: ProgramFamily> Service<F> {
         candidate: Candidate,
         allowance: usize,
         selections: usize,
+        room: Option<usize>,
         bindings: &mut StateBindings,
     ) -> Result<Reservation, Fatal> {
-        // Work composed before this round joins as it is, or waits.
-        if candidate
-            .composed()
-            .is_some_and(|work| selection_charge(work) > selections)
-        {
+        // Work composed before this round joins as it is, or waits: for
+        // selections, or for rows beside work that joined before it.
+        if candidate.composed().is_some_and(|work| {
+            selection_charge(work) > selections
+                || room.is_some_and(|room| work.iter().map(Operation::row_count).sum::<usize>() > room)
+        }) {
             return Ok(Reservation::Returned(Request {
                 record,
                 state: candidate.into_state(),
@@ -5376,6 +5383,123 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert_eq!(residency(service, bindings, second), Some(false), "the second waits while the slot is lent");
         assert!(matches!(service.requests[&second].state, State::Between(_, Stage::NonResident(None))), "it holds no state");
         assert_eq!(service.prefix_cache.len(), entries, "no prefix entry is touched");
+    }
+
+    /// A chunk composed alone with the whole row budget and parked on
+    /// memory, beside a peer selected ahead of it once the wait ends.
+    fn parked_chunk_beside_a_peer() -> (Owner<fixtures::TestFamily>, [(RequestId, PublicationReceiver); 2]) {
+        let (domain, bindings) = fixtures::fixture(None);
+        let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        let requests = [0, 1].map(|_| {
+            owner.admit(fresh(vocabulary), PreparedModelInput::continuation_only(), PrefixRetention::Transient, 4, 0).unwrap()
+        });
+        let (peer, parked) = (requests[0].0, requests[1].0);
+        let Owner { service, pipeline: Pipeline::Idle(bindings) } = &mut owner else { panic!("an idle owner") };
+        assert_eq!(residency(service, bindings, parked), Some(true));
+        let held = service.requests.remove(&peer).expect("the peer");
+        let Ok(Selected::Round(mut alone)) = service.select(bindings) else { panic!("a round of one") };
+        let chunk = alone.groups.pop_front().expect("its group");
+        assert_eq!(chunk.operations().iter().map(Operation::row_count).sum::<usize>(), ROWS, "alone it takes the budget");
+        let wait = Wait { at: service.epoch, on: WaitsOn::Memory };
+        service.park(&mut alone, chunk, wait);
+        service.epoch.advance();
+        service.requests.insert(peer, held);
+        assert_eq!(residency(service, bindings, peer), Some(true));
+        (owner, requests)
+    }
+
+    #[test]
+    fn parked_work_keeps_to_the_row_budget() {
+        let (mut owner, _requests) = parked_chunk_beside_a_peer();
+        let Owner { service, pipeline: Pipeline::Idle(bindings) } = &mut owner else { panic!("an idle owner") };
+        let Ok(Selected::Round(round)) = service.select(bindings) else { panic!("a round") };
+        let rows = round.groups.iter().flat_map(|group| group.operations()).map(Operation::row_count).sum::<usize>();
+        assert!(rows <= ROWS, "the round holds {rows} rows of a budget of {ROWS}");
+    }
+
+    /// A prompt chunk parked on memory with the whole budget, beside a peer
+    /// selected ahead of it once the wait ends: on a CPU load both complete,
+    /// generating every token, neither refused for the launch's rows.
+    #[test]
+    fn parked_work_and_its_peer_both_complete() {
+        use std::task::{Context, Poll, Waker};
+        const BUDGET: usize = 4;
+        const GENERATED: usize = 6;
+        let (directory, definition, domain, bindings) = fixtures::loaded::plain("parked-beside-a-peer", 64);
+        let (vocabulary, context) = (definition.decoder.vocabulary as usize, definition.decoder.context_limit as usize);
+        let budget = ServiceLimits { prefill: PrefillAllowance::Explicit(BUDGET), decode_tokens: BUDGET, ..limits() };
+        let mut owner: Option<Owner<magnitude_executor::NativeFamily>> =
+            Some(Owner::new(domain, bindings, budget, Arc::new(NoWakes)).unwrap());
+        let admit = |owner: &mut Owner<magnitude_executor::NativeFamily>, now: u64| {
+            let prompt = (0..8).map(|index| TokenId(((index * 37 + 16) % vocabulary) as u32)).collect::<Vec<_>>();
+            let options = Options {
+                max_tokens: GENERATED,
+                output_capacity: GENERATED,
+                context_limit: context,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Default::default() },
+                seed: 7,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            let layout = InputLayout::new(prompt.len(), vec![]).unwrap();
+            let generation = Generation::new(prompt, layout, options, None).unwrap();
+            owner.admit(generation, PreparedModelInput::continuation_only(), PrefixRetention::Transient, GENERATED, now).unwrap()
+        };
+        let (peer, peer_receiver) = admit(owner.as_mut().unwrap(), 0);
+        // Older by more than residency's preference, the peer is taken first.
+        let mut now = 3_000_000_000;
+        let (_, parked_receiver) = admit(owner.as_mut().unwrap(), now);
+        {
+            let Owner { service, pipeline: Pipeline::Idle(bindings) } = owner.as_mut().unwrap() else { panic!("an idle owner") };
+            service.now = now;
+            let held = service.requests.remove(&peer).expect("the peer");
+            let Ok(Selected::Round(mut alone)) = service.select(bindings) else { panic!("a round of one") };
+            let chunk = alone.groups.pop_front().expect("its group");
+            assert_eq!(chunk.operations().iter().map(Operation::row_count).sum::<usize>(), BUDGET, "alone it takes the budget");
+            let wait = Wait { at: service.epoch, on: WaitsOn::Memory };
+            service.park(&mut alone, chunk, wait);
+            service.epoch.advance();
+            service.requests.insert(peer, held);
+        }
+        // Each run moves the owner out and back in its own frame.
+        let run = |owner: &mut Option<Owner<magnitude_executor::NativeFamily>>, now: u64| {
+            let (ran, _) = owner.take().expect("the owner is between runs").run(now).unwrap_or_else(|error| panic!("the owner stopped: {error}"));
+            *owner = Some(ran);
+        };
+        type Ended = Option<Result<FinishReason, RequestError>>;
+        let mut streams: [(PublicationReceiver, Vec<TokenId>, Ended); 2] =
+            [(peer_receiver, Vec::new(), None), (parked_receiver, Vec::new(), None)];
+        for _ in 0..10_000 {
+            for (receiver, tokens, end) in &mut streams {
+                while end.is_none() {
+                    match receiver.poll_next(&mut Context::from_waker(Waker::noop())) {
+                        Poll::Ready(Some(Publication::Output(output))) => tokens.extend(output.iter().map(|output| output.token)),
+                        Poll::Ready(Some(Publication::Completed { finish, .. })) => *end = Some(Ok(finish)),
+                        Poll::Ready(Some(Publication::Failed(error))) => *end = Some(Err(error)),
+                        Poll::Ready(None) => panic!("a stream ends with a terminal publication"),
+                        Poll::Pending => break,
+                    }
+                }
+            }
+            if streams.iter().all(|(_, _, end)| end.is_some()) {
+                break;
+            }
+            run(&mut owner, now);
+            now += 1_000_000;
+        }
+        for (_, tokens, end) in streams {
+            assert_eq!(end, Some(Ok(FinishReason::Length)));
+            assert_eq!(tokens.len(), GENERATED);
+        }
+        drop(owner);
+        std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
     }
 
     /// Relief carried out for a claim short of memory evicts exactly the
