@@ -364,6 +364,7 @@ fn real_gguf_2gpu_symmetric_and_asymmetric_reversed_e2e() {
         .and_then(|v| v.parse::<u64>().ok())
         .map(|mib| magnitude_executor::WeightBound::Room(mib << 20));
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
@@ -1763,6 +1764,7 @@ fn synthetic_llama_18b_2gpu_bandwidth_speedup_e2e() {
         .and_then(|v| v.parse::<u64>().ok())
         .map(|mib| magnitude_executor::WeightBound::Room(mib << 20));
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
@@ -2405,6 +2407,7 @@ fn real_gguf_2gpu_interleaved_multi_sequence_isolation() {
         conversations: std::num::NonZeroUsize::new(2).unwrap(),
     };
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path, ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
@@ -2748,6 +2751,7 @@ fn real_gguf_2gpu_load_mesh_domain_measured_topology_and_worker_serving() {
         conversations: std::num::NonZeroUsize::new(2).unwrap(),
     };
     let mut resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
@@ -3509,6 +3513,7 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
         .and_then(|v| v.parse::<u64>().ok())
         .map(|mib| magnitude_executor::WeightBound::Room(mib << 20));
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(
             gguf_path.to_path_buf(),
             ProjectorSelection::Disabled,
@@ -4935,6 +4940,7 @@ fn real_moe_2gpu_kl_isolation_e2e() {
         .and_then(|v| v.parse::<u64>().ok())
         .map(|mib| magnitude_executor::WeightBound::Room(mib << 20));
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
@@ -6192,6 +6198,7 @@ fn pipelined_prefill_fragmented_continuation_all_rows_and_decode_e2e() {
         .and_then(|v| v.parse::<u64>().ok())
         .map(|mib| magnitude_executor::WeightBound::Room(mib << 20));
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
@@ -6446,6 +6453,7 @@ fn pipelined_prefill_fault_injection_quarantine_e2e() {
             conversations: std::num::NonZeroUsize::MIN,
         };
         let resolved = EngineConfiguration {
+            model_sha256: None,
             package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
             model: ModelPolicy {
                 draft_policy: None,
@@ -7306,6 +7314,7 @@ fn run_synthetic_2gpu_parity_and_bench(
         conversations: std::num::NonZeroUsize::MIN,
     };
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path.to_path_buf(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
@@ -8015,6 +8024,7 @@ fn streamed_mesh_expert_bank_2gpu_partial_rank_refusal_teardown_e2e() {
     let tight_cap = magnitude_executor::WeightBound::Room(56 << 20);
     let kernel_cache = resolve_test_kernel_cache(Some(tight_cap));
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
@@ -8201,6 +8211,7 @@ fn deepseek41_engram_2gpu_interleaved_sequences_and_ngram_refusal_retry_e2e() {
     .expect("write synthetic deepseek41 GGUF");
 
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
@@ -8473,6 +8484,7 @@ fn run_p1_reference_for_selector(
         conversations: std::num::NonZeroUsize::MIN,
     };
     let resolved = EngineConfiguration {
+        model_sha256: None,
         package: PackageOptions::single(gguf_path.to_path_buf(), ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
