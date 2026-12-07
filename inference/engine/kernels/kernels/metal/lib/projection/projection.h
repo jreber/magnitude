@@ -431,11 +431,11 @@ struct EpilogueRound<Scaled<Out>> {
     static bool is_unrounded(thread const Scaled<Out> &s) { return EpilogueRound<Out>::is_unrounded(s.out); }
     static auto static_rounded(thread const Scaled<Out> &s) {
         auto inner = EpilogueRound<Out>::static_rounded(s.out);
-        return Scaled<decltype(inner)>{inner, s.first, s.second};
+        return Scaled<metal::remove_addrspace_t<decltype(inner)>>{inner, s.first, s.second};
     }
     static auto unrounded(thread const Scaled<Out> &s) {
         auto inner = EpilogueRound<Out>::unrounded(s.out);
-        return Scaled<decltype(inner)>{inner, s.first, s.second};
+        return Scaled<metal::remove_addrspace_t<decltype(inner)>>{inner, s.first, s.second};
     }
 };
 
@@ -1516,11 +1516,11 @@ struct EpilogueRound<gemm_store<Out>> {
     static bool is_unrounded(thread const gemm_store<Out> &s) { return EpilogueRound<Out>::is_unrounded(s.out); }
     static auto static_rounded(thread const gemm_store<Out> &s) {
         auto inner = EpilogueRound<Out>::static_rounded(s.out);
-        return gemm_store<decltype(inner)>{inner, s.m0, s.m_rows, s.first, s.rows};
+        return gemm_store<metal::remove_addrspace_t<decltype(inner)>>{inner, s.m0, s.m_rows, s.first, s.rows};
     }
     static auto unrounded(thread const gemm_store<Out> &s) {
         auto inner = EpilogueRound<Out>::unrounded(s.out);
-        return gemm_store<decltype(inner)>{inner, s.m0, s.m_rows, s.first, s.rows};
+        return gemm_store<metal::remove_addrspace_t<decltype(inner)>>{inner, s.m0, s.m_rows, s.first, s.rows};
     }
 };
 
